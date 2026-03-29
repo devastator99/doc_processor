@@ -1,0 +1,91 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Doc Processor – Docker Compose
+#
+# Services:
+#   redis   – single Redis instance (broker DB=1, results DB=2, app DB=0)
+#   api     – FastAPI application (uvicorn)
+#   worker  – Celery worker(s)
+#   flower  – Celery monitoring UI (optional, port 5555)
+# ─────────────────────────────────────────────────────────────────────────────
+
+x-common-env: &common-env
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  DEBUG: "false"
+  PROCESSING_DELAY_MIN: "10"
+  PROCESSING_DELAY_MAX: "20"
+  TASK_MAX_RETRIES: "3"
+  TASK_FAILURE_RATE: "0.15"
+  RATE_LIMIT_REQUESTS: "20"
+  RATE_LIMIT_WINDOW_SECONDS: "60"
+
+services:
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    command: >
+      redis-server
+      --maxmemory 256mb
+      --maxmemory-policy volatile-lru
+      --appendonly yes
+
+  # ── FastAPI ────────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      <<: *common-env
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ── Celery worker ──────────────────────────────────────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+    depends_on:
+      redis:
+        condition: service_healthy
+    # Scale workers: docker compose up --scale worker=3
+    deploy:
+      replicas: 1
+
+  # ── Flower (Celery monitoring UI) ─────────────────────────────────────────
+  flower:
+    image: mher/flower:2.0
+    restart: unless-stopped
+    ports:
+      - "5555:5555"
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/1
+    depends_on:
+      - redis
+      - worker
+    command: celery --broker=redis://redis:6379/1 flower --port=5555
+
+volumes:
+  redis_data:

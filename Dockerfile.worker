@@ -1,0 +1,34 @@
+# Worker image – same multi-stage pattern as Dockerfile to keep gcc out of
+# the production layer. Scale workers independently with:
+#   docker compose up --scale worker=N
+
+# ── Stage 1: install dependencies (with build tools) ─────────────────────────
+FROM python:3.11-slim AS deps
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends gcc \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# ── Stage 2: lean production image (no compiler) ─────────────────────────────
+FROM python:3.11-slim
+
+RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
+
+WORKDIR /app
+
+# Copy only the installed packages and entry-point scripts from the build stage
+COPY --from=deps /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=deps /usr/local/bin /usr/local/bin
+
+COPY --chown=appuser:appgroup . .
+
+USER appuser
+
+# --loglevel info  → structured logs visible in docker compose logs
+# --concurrency 4  → 4 parallel task slots per worker container
+CMD ["celery", "-A", "app.infrastructure.celery_app.celery_app", "worker", \
+     "--loglevel=info", "--concurrency=4", "--queues=celery"]

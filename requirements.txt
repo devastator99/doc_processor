@@ -1,0 +1,21 @@
+# ── Web framework ────────────────────────────────────────────────────────────
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.17      # required for UploadFile support
+
+# ── Task queue ────────────────────────────────────────────────────────────────
+celery>=5.4.0
+redis>=5.2.0                  # both asyncio (aioredis) and sync clients
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+pydantic>=2.10.0
+pydantic-settings>=2.6.0
+
+# ── HTTP client (webhook dispatch) ───────────────────────────────────────────
+httpx>=0.28.0
+
+# ── Testing ───────────────────────────────────────────────────────────────────
+pytest>=8.0.0
+pytest-asyncio>=0.24.0
+httpx                         # already listed – used by TestClient too
+fakeredis>=2.26.0             # in-memory Redis for unit tests
