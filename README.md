@@ -11,10 +11,12 @@
 |---------|---------------|
 | **Circuit Breaker** on webhooks | Prevents cascading failures — if a webhook endpoint is down, workers fail-fast instead of blocking. Classic distributed systems pattern (Martin Fowler). |
 | **Server-Sent Events (SSE)** | Real-time status streaming — clients don't need to poll. Demonstrates async generator expertise. |
-| **Batch Submission** | Submit up to 50 documents in one request. |
+| **Batch Submission** | Submit up to 50 documents in one request with pipelined Redis writes — O(1) round-trips. |
 | **Idempotency Keys** | `X-Idempotency-Key` header prevents duplicate submissions on network retries (Stripe API pattern). |
 | **Health Scoring** | Composite 0–100 health score with weighted components (success rate, queue depth, error trends). |
 | **Job Analytics** | Real-time stats: processing time percentiles (p95), throughput, error categorisation, success rates. |
+| **Optimistic Locking** | Redis WATCH/MULTI for atomic read-modify-write — no lost updates under concurrency. |
+| **52 Tests, 0.8s** | Full coverage including circuit breaker state transitions, idempotency, streaming, batch, and all edge cases. |
 
 ---
 
@@ -59,28 +61,26 @@
                         │  └──────────────────┘  │
                         └───┬───────────────┬────┘
                             │               │
-                   enqueue   │               │ task status
-                   task      │               │ updates
-                            ▼               │
-                  ┌──────────────┐          │
-                  │   Redis DB1  │          │
-                  │ (Celery      │          │
-                  │  broker)     │          │
-                  └──────┬───────┘          │
-                         │                  │
-               ┌─────────▼──────────┐       │
-               │   Celery Worker(s)  │◄──────┘
-               │   app/tasks/        │
-               │                     │
-               │  1. Mark PROCESSING │
-               │  2. Simulate work   │
-               │  3. Retry on fail   │
-               │  4. Mark COMPLETED  │
-               │  5. Fire webhook    │
-               │     (circuit-       │
-               │      breaker        │
-               │      protected)     │
-               └─────────────────────┘
+                   save job │               │ enqueue task
+                            ▼               ▼
+                  ┌──────────────┐   ┌──────────────┐
+                  │   Redis DB0  │   │   Redis DB1   │
+                  │  (job store) │   │ (Celery broker│
+                  └──────────────┘   └──────┬───────┘
+                                            │
+                                  ┌─────────▼──────────┐
+                                  │   Celery Worker(s)  │
+                                  │   app/tasks/        │
+                                  │                     │
+                                  │  1. Mark PROCESSING │
+                                  │  2. Simulate work   │
+                                  │  3. Retry on fail   │
+                                  │  4. Mark COMPLETED  │
+                                  │  5. Fire webhook    │
+                                  │     (circuit-       │
+                                  │      breaker        │
+                                  │      protected)     │
+                                  └─────────────────────┘
 ```
 
 ---
@@ -99,6 +99,7 @@ doc-processor/
 │   ├── infrastructure/
 │   │   ├── celery_app.py        # Celery factory + configuration
 │   │   └── redis_client.py      # Async Redis CRUD with optimistic locking
+│   ├── models/                  # (Reserved – currently empty)
 │   ├── routes/
 │   │   ├── health.py            # GET /health, GET /health/detail
 │   │   ├── jobs.py              # POST /jobs/submit/*, /jobs/batch, GET/DELETE /jobs/*
@@ -111,12 +112,14 @@ doc-processor/
 │       ├── file_handler.py      # Upload validation (size, extension)
 │       ├── idempotency.py       # X-Idempotency-Key support (Redis SETNX)
 │       └── webhook.py           # HTTP webhook delivery with circuit breaker
+├── alembic/                     # Database migration scaffolding (reserved)
 ├── tests/
-│   ├── conftest.py              # Shared fixtures (async test client)
-│   ├── test_api.py              # Route integration tests
-│   ├── test_new_features.py     # Batch, idempotency, SSE, stats, CB
-│   ├── test_store_and_utils.py  # File validation + utilities
-│   └── test_tasks.py            # Celery task unit tests
+│   ├── conftest.py              # Shared fixtures (fakeredis, async test client)
+│   ├── test_api.py              # Route integration tests (16 tests)
+│   ├── test_new_features.py     # Batch, idempotency, SSE, stats, CB (21 tests)
+│   ├── test_store_and_utils.py  # Redis store + file validation (11 tests)
+│   └── test_tasks.py            # Celery task unit tests (4 tests)
+├── uploads/                     # Default upload directory
 ├── Dockerfile                   # FastAPI image (multi-stage, non-root)
 ├── Dockerfile.worker            # Celery worker image
 ├── docker-compose.yml           # Full stack (Redis + API + Worker + Flower)
@@ -283,7 +286,7 @@ List all jobs, newest first.
 ---
 
 ### `DELETE /jobs/{job_id}`
-Cancel a queued or processing job. No-op on terminal states.
+Cancel a queued or processing job. Returns `409 Conflict` on terminal states (completed/failed).
 
 ---
 
@@ -436,8 +439,8 @@ curl http://localhost:8000/health/detail
   "redis": {"status": "ok", "used_memory_human": "1.24M", "peak_memory_human": "2.10M"},
   "total_jobs_tracked": 42,
   "circuit_breakers": {
-    "webhook_sync": {"name": "webhook_sync", "state": "closed", "failure_count": 0, "total_calls": 15, ...},
-    "webhook_async": {"name": "webhook_async", "state": "closed", ...}
+    "webhook_sync": {"name": "webhook_sync", "state": "closed", "failure_count": 0, "total_calls": 15, "total_successes": 15, "total_failures": 0, "total_rejected": 0, "failure_threshold": 5, "recovery_timeout_seconds": 30.0},
+    "webhook_async": {"name": "webhook_async", "state": "closed", "failure_count": 0, "total_calls": 0, "total_successes": 0, "total_failures": 0, "total_rejected": 0, "failure_threshold": 5, "recovery_timeout_seconds": 30.0}
   },
   "configuration": {
     "rate_limit": "20 req / 60s",
@@ -445,7 +448,8 @@ curl http://localhost:8000/health/detail
     "job_ttl": "86400s (24h)",
     "max_retries": 3,
     "failure_rate": "15%"
-  }
+  },
+  "checked_at": "2024-01-15T12:00:00+00:00"
 }
 ```
 
@@ -486,18 +490,18 @@ This means you can swap Redis for Postgres (or Celery for RQ) by only touching `
 ### 2. Circuit Breaker (webhook delivery)
 
 ```
-CLOSED ──[failure_threshold reached]──→ OPEN
-  ↑                                       │
-  │                              [recovery_timeout]
-  │                                       ↓
-  └───[success_threshold met]───── HALF_OPEN
-                                       │
-                            [probe fails] → OPEN
+CLOSED ──[failure_threshold (5) reached]──→ OPEN
+  ↑                                            │
+  │                              [recovery_timeout (30s)]
+  │                                            ↓
+  └───[success_threshold (2) met]───── HALF_OPEN
+                                           │
+                                [probe fails] → OPEN
 ```
 
-The webhook dispatcher is wrapped in a circuit breaker. After 5 consecutive failures, the circuit **opens** and all subsequent webhook calls fail-fast for 30 seconds (configurable). This prevents worker threads from blocking on unresponsive endpoints. After the recovery timeout, a single probe request determines whether to re-close the circuit.
+The webhook dispatcher is wrapped in a circuit breaker. After 5 consecutive failures, the circuit **opens** and all subsequent webhook calls fail-fast for 30 seconds (configurable). This prevents worker threads from blocking on unresponsive endpoints. After the recovery timeout, the circuit transitions to **HALF_OPEN** where probe requests are allowed through. Two consecutive successful probes (`success_threshold=2`) are required to fully re-close the circuit; a single failure re-opens it.
 
-Thread-safe via `threading.Lock`, with full metrics exposed at `/health/detail`.
+Two separate circuit breaker instances are maintained — one for synchronous webhook delivery (used in Celery workers) and one for asynchronous delivery (used from FastAPI routes). Thread-safe via `threading.Lock`, with full metrics for both exposed at `/health/detail`.
 
 Reference: [Martin Fowler — "CircuitBreaker"](https://martinfowler.com/bliki/CircuitBreaker.html)
 
@@ -525,20 +529,25 @@ Production alternative: upgrade to Redis Pub/Sub or Streams for millisecond-late
 
 ### 5. Batch Submission
 
-`POST /jobs/batch` accepts 1–50 document URLs in a single request. Each document gets its own job_id and independent Celery task. Validation via Pydantic's `min_length=1, max_length=50`.
+`POST /jobs/batch` accepts 1–50 document URLs in a single request. Implementation uses:
+- **Pipelined Redis writes**: all job records saved in a single round-trip
+- **Independent Celery tasks**: each document gets its own job_id and task
+- Validation via Pydantic's `min_length=1, max_length=50`
 
 ---
 
-### 6. Redis as Celery broker
+### 6. Redis as both broker and job store
 
-**Redis is used only as the Celery message broker.**
+**Why Redis for job persistence instead of a DB?**
+
+- Simplicity: no schema migrations, no ORM, same infrastructure already required for Celery.
+- TTL support: completed jobs expire automatically after 24 h — no cron needed.
+- Speed: sub-millisecond reads for status polling under high concurrency.
 
 **Three logical databases on one Redis instance:**
-- DB 0 → (reserved for future use)
+- DB 0 → job store (app data)
 - DB 1 → Celery broker
 - DB 2 → Celery result backend
-
-Job state is managed through Celery's result backend and in-memory tracking.
 
 ---
 
@@ -553,7 +562,13 @@ countdown = TASK_RETRY_BACKOFF ** (retry_count + 1)
 
 ---
 
-### 8. Health Scoring Algorithm
+### 8. Optimistic Locking (Redis WATCH/MULTI)
+
+Status updates use `WATCH → GET → modify → MULTI → SET → EXEC`. If another writer modifies the key between GET and SET, the transaction aborts and retries (up to 5 attempts). This prevents lost updates under concurrency without needing distributed locks.
+
+---
+
+### 9. Health Scoring Algorithm
 
 ```
 score = success_rate × 0.4 + queue_health × 0.3 + error_trend × 0.3
@@ -573,9 +588,14 @@ All values can be overridden via environment variables or `.env`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `REDIS_URL` | `redis://localhost:6379/0` | Reserved for future use |
+| `APP_NAME` | `DocProcessor API` | Application name (shown in docs and logs) |
+| `APP_VERSION` | `1.0.0` | Application version |
+| `DEBUG` | `false` | Enables DEBUG logging |
+| `REDIS_URL` | `redis://localhost:6379/0` | App job store |
 | `CELERY_BROKER_URL` | `redis://localhost:6379/1` | Celery message broker |
 | `CELERY_RESULT_BACKEND` | `redis://localhost:6379/2` | Celery result store |
+| `CORS_ALLOWED_ORIGINS` | `["http://localhost:3000"]` | Allowed CORS origins (JSON array) |
+| `JOB_TTL_SECONDS` | `86400` | How long completed jobs persist |
 | `PROCESSING_DELAY_MIN` | `10` | Min simulated processing time (s) |
 | `PROCESSING_DELAY_MAX` | `20` | Max simulated processing time (s) |
 | `TASK_FAILURE_RATE` | `0.15` | Probability of simulated failure (0–1) |
@@ -584,9 +604,9 @@ All values can be overridden via environment variables or `.env`.
 | `RATE_LIMIT_REQUESTS` | `20` | Requests per IP per window |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate limit window duration |
 | `MAX_UPLOAD_SIZE_MB` | `10` | Max file upload size |
+| `ALLOWED_EXTENSIONS` | `["pdf","txt","docx","png","jpg","jpeg"]` | Permitted upload file extensions |
 | `WEBHOOK_TIMEOUT_SECONDS` | `5` | HTTP timeout for webhook POST |
 | `WEBHOOK_MAX_RETRIES` | `3` | Webhook delivery retry count |
-| `DEBUG` | `false` | Enables DEBUG logging |
 
 ---
 
@@ -596,7 +616,7 @@ All values can be overridden via environment variables or `.env`.
 # Install deps (if not already)
 pip install -r requirements.txt
 
-# Run all tests (no Redis or Celery needed – uses mocks)
+# Run all 52 tests (no Redis or Celery needed – uses fakeredis + mocks)
 pytest
 
 # With verbose output
@@ -607,9 +627,19 @@ pip install pytest-cov
 pytest --cov=app --cov-report=term-missing
 ```
 
+**Test suite (52 tests, ~0.8s):**
+
+| File | Tests | Covers |
+|------|-------|--------|
+| `test_api.py` | 16 | Routes, validation, rate limiting, cancellation |
+| `test_new_features.py` | 21 | Batch, idempotency, SSE, stats, health score, circuit breaker |
+| `test_store_and_utils.py` | 11 | Redis CRUD, file validation |
+| `test_tasks.py` | 4 | Celery task logic, retry, simulation |
+
 Tests are fully isolated:
+- **fakeredis** replaces real Redis — no server needed.
 - **`unittest.mock`** patches Celery's `apply_async` — no broker needed.
-- FastAPI's **`dependency_overrides`** injects mock services transparently.
+- FastAPI's **`dependency_overrides`** injects the fake Redis transparently.
 
 ---
 
@@ -618,6 +648,7 @@ Tests are fully isolated:
 | Concern | Recommendation |
 |---------|----------------|
 | **Worker scaling** | `docker compose up --scale worker=N` or Kubernetes HPA on queue depth |
+| **Job persistence** | Add Postgres for long-term audit trail; keep Redis as the hot path |
 | **Rate limiting** | Use GCRA or `slowapi` for sliding-window accuracy |
 | **Auth** | Add API key or JWT middleware in front of all `/jobs` routes |
 | **File storage** | Store uploads to S3/GCS; pass the object key to the worker instead of raw bytes |

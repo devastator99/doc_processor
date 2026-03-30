@@ -2,7 +2,7 @@
 # Doc Processor – Docker Compose
 #
 # Services:
-#   redis   – single Redis instance (broker DB=1, results DB=2)
+#   redis   – single Redis instance (broker DB=1, results DB=2, app DB=0)
 #   api     – FastAPI application (uvicorn)
 #   worker  – Celery worker(s)
 #   flower  – Celery monitoring UI (optional, port 5555)
