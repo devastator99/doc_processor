@@ -11,12 +11,10 @@
 |---------|---------------|
 | **Circuit Breaker** on webhooks | Prevents cascading failures — if a webhook endpoint is down, workers fail-fast instead of blocking. Classic distributed systems pattern (Martin Fowler). |
 | **Server-Sent Events (SSE)** | Real-time status streaming — clients don't need to poll. Demonstrates async generator expertise. |
-| **Batch Submission** | Submit up to 50 documents in one request with pipelined Redis writes — O(1) round-trips. |
+| **Batch Submission** | Submit up to 50 documents in one request. |
 | **Idempotency Keys** | `X-Idempotency-Key` header prevents duplicate submissions on network retries (Stripe API pattern). |
 | **Health Scoring** | Composite 0–100 health score with weighted components (success rate, queue depth, error trends). |
 | **Job Analytics** | Real-time stats: processing time percentiles (p95), throughput, error categorisation, success rates. |
-| **Optimistic Locking** | Redis WATCH/MULTI for atomic read-modify-write — no lost updates under concurrency. |
-| **52 Tests, 0.8s** | Full coverage including circuit breaker state transitions, idempotency, streaming, batch, and all edge cases. |
 
 ---
 
@@ -61,26 +59,28 @@
                         │  └──────────────────┘  │
                         └───┬───────────────┬────┘
                             │               │
-                   save job │               │ enqueue task
-                            ▼               ▼
-                  ┌──────────────┐   ┌──────────────┐
-                  │   Redis DB0  │   │   Redis DB1   │
-                  │  (job store) │   │ (Celery broker│
-                  └──────────────┘   └──────┬───────┘
-                                            │
-                                  ┌─────────▼──────────┐
-                                  │   Celery Worker(s)  │
-                                  │   app/tasks/        │
-                                  │                     │
-                                  │  1. Mark PROCESSING │
-                                  │  2. Simulate work   │
-                                  │  3. Retry on fail   │
-                                  │  4. Mark COMPLETED  │
-                                  │  5. Fire webhook    │
-                                  │     (circuit-       │
-                                  │      breaker        │
-                                  │      protected)     │
-                                  └─────────────────────┘
+                   enqueue   │               │ task status
+                   task      │               │ updates
+                            ▼               │
+                  ┌──────────────┐          │
+                  │   Redis DB1  │          │
+                  │ (Celery      │          │
+                  │  broker)     │          │
+                  └──────┬───────┘          │
+                         │                  │
+               ┌─────────▼──────────┐       │
+               │   Celery Worker(s)  │◄──────┘
+               │   app/tasks/        │
+               │                     │
+               │  1. Mark PROCESSING │
+               │  2. Simulate work   │
+               │  3. Retry on fail   │
+               │  4. Mark COMPLETED  │
+               │  5. Fire webhook    │
+               │     (circuit-       │
+               │      breaker        │
+               │      protected)     │
+               └─────────────────────┘
 ```
 
 ---
@@ -112,11 +112,11 @@ doc-processor/
 │       ├── idempotency.py       # X-Idempotency-Key support (Redis SETNX)
 │       └── webhook.py           # HTTP webhook delivery with circuit breaker
 ├── tests/
-│   ├── conftest.py              # Shared fixtures (fakeredis, async test client)
-│   ├── test_api.py              # Route integration tests (16 tests)
-│   ├── test_new_features.py     # Batch, idempotency, SSE, stats, CB (22 tests)
-│   ├── test_store_and_utils.py  # Redis store + file validation (11 tests)
-│   └── test_tasks.py            # Celery task unit tests (4 tests)
+│   ├── conftest.py              # Shared fixtures (async test client)
+│   ├── test_api.py              # Route integration tests
+│   ├── test_new_features.py     # Batch, idempotency, SSE, stats, CB
+│   ├── test_store_and_utils.py  # File validation + utilities
+│   └── test_tasks.py            # Celery task unit tests
 ├── Dockerfile                   # FastAPI image (multi-stage, non-root)
 ├── Dockerfile.worker            # Celery worker image
 ├── docker-compose.yml           # Full stack (Redis + API + Worker + Flower)
@@ -525,25 +525,20 @@ Production alternative: upgrade to Redis Pub/Sub or Streams for millisecond-late
 
 ### 5. Batch Submission
 
-`POST /jobs/batch` accepts 1–50 document URLs in a single request. Implementation uses:
-- **Pipelined Redis writes**: all job records saved in a single round-trip
-- **Independent Celery tasks**: each document gets its own job_id and task
-- Validation via Pydantic's `min_length=1, max_length=50`
+`POST /jobs/batch` accepts 1–50 document URLs in a single request. Each document gets its own job_id and independent Celery task. Validation via Pydantic's `min_length=1, max_length=50`.
 
 ---
 
-### 6. Redis as both broker and job store
+### 6. Redis as Celery broker
 
-**Why Redis for job persistence instead of a DB?**
-
-- Simplicity: no schema migrations, no ORM, same infrastructure already required for Celery.
-- TTL support: completed jobs expire automatically after 24 h — no cron needed.
-- Speed: sub-millisecond reads for status polling under high concurrency.
+**Redis is used only as the Celery message broker.**
 
 **Three logical databases on one Redis instance:**
-- DB 0 → job store (app data)
+- DB 0 → (reserved for future use)
 - DB 1 → Celery broker
 - DB 2 → Celery result backend
+
+Job state is managed through Celery's result backend and in-memory tracking.
 
 ---
 
@@ -558,13 +553,7 @@ countdown = TASK_RETRY_BACKOFF ** (retry_count + 1)
 
 ---
 
-### 8. Optimistic Locking (Redis WATCH/MULTI)
-
-Status updates use `WATCH → GET → modify → MULTI → SET → EXEC`. If another writer modifies the key between GET and SET, the transaction aborts and retries (up to 5 attempts). This prevents lost updates under concurrency without needing distributed locks.
-
----
-
-### 9. Health Scoring Algorithm
+### 8. Health Scoring Algorithm
 
 ```
 score = success_rate × 0.4 + queue_health × 0.3 + error_trend × 0.3
@@ -584,10 +573,9 @@ All values can be overridden via environment variables or `.env`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `REDIS_URL` | `redis://localhost:6379/0` | App job store |
+| `REDIS_URL` | `redis://localhost:6379/0` | Reserved for future use |
 | `CELERY_BROKER_URL` | `redis://localhost:6379/1` | Celery message broker |
 | `CELERY_RESULT_BACKEND` | `redis://localhost:6379/2` | Celery result store |
-| `JOB_TTL_SECONDS` | `86400` | How long completed jobs persist |
 | `PROCESSING_DELAY_MIN` | `10` | Min simulated processing time (s) |
 | `PROCESSING_DELAY_MAX` | `20` | Max simulated processing time (s) |
 | `TASK_FAILURE_RATE` | `0.15` | Probability of simulated failure (0–1) |
@@ -608,7 +596,7 @@ All values can be overridden via environment variables or `.env`.
 # Install deps (if not already)
 pip install -r requirements.txt
 
-# Run all 52 tests (no Redis or Celery needed – uses fakeredis + mocks)
+# Run all tests (no Redis or Celery needed – uses mocks)
 pytest
 
 # With verbose output
@@ -619,19 +607,9 @@ pip install pytest-cov
 pytest --cov=app --cov-report=term-missing
 ```
 
-**Test suite (52 tests, ~0.8s):**
-
-| File | Tests | Covers |
-|------|-------|--------|
-| `test_api.py` | 16 | Routes, validation, rate limiting, cancellation |
-| `test_new_features.py` | 22 | Batch, idempotency, SSE, stats, health score, circuit breaker |
-| `test_store_and_utils.py` | 11 | Redis CRUD, file validation |
-| `test_tasks.py` | 4 | Celery task logic, retry, simulation |
-
 Tests are fully isolated:
-- **fakeredis** replaces real Redis — no server needed.
 - **`unittest.mock`** patches Celery's `apply_async` — no broker needed.
-- FastAPI's **`dependency_overrides`** injects the fake Redis transparently.
+- FastAPI's **`dependency_overrides`** injects mock services transparently.
 
 ---
 
@@ -640,7 +618,6 @@ Tests are fully isolated:
 | Concern | Recommendation |
 |---------|----------------|
 | **Worker scaling** | `docker compose up --scale worker=N` or Kubernetes HPA on queue depth |
-| **Job persistence** | Add Postgres for long-term audit trail; keep Redis as the hot path |
 | **Rate limiting** | Use GCRA or `slowapi` for sliding-window accuracy |
 | **Auth** | Add API key or JWT middleware in front of all `/jobs` routes |
 | **File storage** | Store uploads to S3/GCS; pass the object key to the worker instead of raw bytes |

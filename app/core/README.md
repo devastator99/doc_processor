@@ -18,7 +18,7 @@ Single source of truth for every schema in the system.
 |-------|------|
 | `JobStatus` | Enum: `queued`, `processing`, `completed`, `failed` |
 | `DocumentType` | Enum: `file`, `url` |
-| `JobRecord` | Full job record — persisted in Redis as JSON, never returned raw to callers |
+| `JobRecord` | Full job record — used internally, never returned raw to callers |
 | `SubmitURLRequest` | Request body for `POST /jobs/submit/url` |
 | `JobSubmitResponse` | Response for submission endpoints |
 | `DocumentResult` | Extraction result nested inside `JobStatusResponse` |
@@ -29,8 +29,8 @@ Single source of truth for every schema in the system.
 `JobRecord` is the one model that crosses every layer boundary:
 
 ```
-API route  →  saves JobRecord to Redis
-Celery task  →  loads JobRecord, mutates status/result, saves back
+API route  →  creates JobRecord, enqueues Celery task
+Celery task  →  loads JobRecord, mutates status/result
 API route  →  loads JobRecord, projects into JobStatusResponse for caller
 ```
 
@@ -38,7 +38,7 @@ Serialisation uses Pydantic v2's `model_dump_json()` / `model_validate_json()`
 directly — no intermediate DTO or ORM layer.
 
 `JobRecord.touch()` bumps `updated_at` to `datetime.now(timezone.utc)`.
-Call it before every `_save_record` / `save_job` call.
+Call it before every save operation.
 
 ---
 
@@ -49,7 +49,7 @@ to HTTP responses in the route handlers.
 
 | Exception | HTTP status | Raised by |
 |-----------|------------|-----------|
-| `JobNotFoundError` | 404 | `redis_client.get_job` |
+| `JobNotFoundError` | 404 | Job lookup failures |
 | `UnsupportedFileTypeError` | 422 | `utils.file_handler.validate_upload` |
 | `FileTooLargeError` | 422 | `utils.file_handler.validate_upload` |
 
